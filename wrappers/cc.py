@@ -95,6 +95,20 @@ def has_input_file(args: list[str]) -> bool:
 
     return False
 
+def has_debug_info(args: list[str]) -> bool:
+    enabled = False
+
+    for arg in args:
+        if arg == "-g0":
+            enabled = False
+        elif arg == "-g" or arg in {
+            "-g1", "-g2", "-g3",
+            "-ggdb", "-ggdb1", "-ggdb2", "-ggdb3",
+            "-gline-tables-only",
+        } or arg.startswith("-gdwarf-"):
+            enabled = True
+
+    return enabled
 
 def run_clang_info(
     *,
@@ -118,15 +132,52 @@ def run_clang_info(
 
     os.execvp(cmd[0], cmd)
 
+def extract_sysroot(
+    args: list[str],
+    default: Path,
+) -> tuple[Path, list[str]]:
+    sysroot = default
+    remaining = []
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+
+        if arg == "--":
+            remaining.extend(args[i:])
+            break
+
+        if arg == "--sysroot":
+            if i + 1 >= len(args):
+                raise SystemExit("missing argument for --sysroot")
+
+            sysroot = Path(args[i + 1])
+            i += 2
+            continue
+
+        if arg.startswith("--sysroot="):
+            sysroot = Path(arg.split("=", 1)[1])
+            i += 1
+            continue
+
+        remaining.append(arg)
+        i += 1
+
+    return sysroot, remaining
 
 def main() -> int:
     toolchain_dir = Path(__file__).resolve().parent.parent
-    sysroot = toolchain_dir / TARGET / "sysroot"
+    default_sysroot = toolchain_dir / TARGET / "sysroot"
+
+    sysroot, raw_args = extract_sysroot(
+        sys.argv[1:],
+        default_sysroot,
+    )
+
     includedir = sysroot / "usr/include"
     libdir = sysroot / "usr/lib"
-    resource_dir = sysroot / "usr"
 
-    raw_args = sys.argv[1:]
+    resource_dir = default_sysroot / "usr"
 
     # GCC-kompatible Abfragen, die Buildroot gerne nutzt.
     if raw_args == ["-dumpmachine"]:
@@ -172,6 +223,33 @@ def main() -> int:
     compile_only = is_compile_only(raw_args) or not has_input_file(raw_args)
     args = filter_args(raw_args)
 
+    static_link = "-static" in args
+    shared_link = "-shared" in args
+    relocatable_link = "-r" in args
+
+    link_mode = []
+
+    if not compile_only and not relocatable_link:
+        if static_link:
+            link_mode.append("-Wl,-Bstatic")
+        elif not shared_link:
+            link_mode.append("-Wl,-Bdynamic")
+
+    startup_args = []
+
+    if (
+        not compile_only
+        and not relocatable_link
+        and "-nostdlib" not in raw_args
+        and "-nostartfiles" not in raw_args
+        and not shared_link
+        and not static_link
+    ):
+        startup_args = [
+            "-nostartfiles",
+            str(libdir / "Scrt1.o"),
+        ]
+
     cmd = [
         CLANG,
         f"--target={LLVM_TARGET}",
@@ -179,10 +257,17 @@ def main() -> int:
         f"-isystem{includedir}",
         f"-resource-dir={resource_dir}",
         "-D__linux__",
+        "-fPIC",
+        "-fvisibility=default",
+        *link_mode,
+        *startup_args,
         *args,
     ]
 
     if not compile_only:
+        if has_debug_info(args):
+            cmd.append(f"-B{toolchain_dir / 'tools'}")
+
         cmd.extend(
             [
                 "-fuse-ld=lld",
