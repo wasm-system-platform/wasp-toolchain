@@ -28,6 +28,9 @@ UNSUPPORTED_FLAGS = [
     "-fno-tree-loop-distribute-patterns",
 
     "-pie",
+
+    "-pthread",
+
     "-static-libgcc",
 
     "-ztext",
@@ -274,9 +277,19 @@ def main() -> int:
                 f"-B{libdir}",
                 f"-L{libdir}",
                 "-Wl,--import-memory",
+                "-Wl,--import-table",
                 "-Wl,-z,stack-size=16777216",
             ]
         )
+
+        if (
+            not shared_link
+            and not relocatable_link
+            and "-nostdlib" not in raw_args
+            and "-nostartfiles" not in raw_args
+            and "-nodefaultlibs" not in raw_args
+        ):
+            cmd.append(str(libdir / "libwasp-start.a"))
 
     os.execvp(cmd[0], cmd)
 
